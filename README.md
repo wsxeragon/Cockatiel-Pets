@@ -66,22 +66,10 @@
 
 ## 🚀 快速启动
 
-### 依赖环境
-- Python 3.10+
-- 推荐使用 Windows 10/11 系统
-
-### 安装依赖
-```bash
-git clone https://github.com/wsxeragon/Cockatiel-Pets.git
-cd Cockatiel-Pets
-pip install -r requirements.txt
-```
+ 下载full完整包
 
 ### 启动桌宠
-```bash
-python main.py
-```
-> **Windows 用户便捷方式**：可以直接双击根目录下的 `run_pet.bat` 无终端窗口静默启动。
+> **Windows 用户便捷方式**：解压后，双击CockatielPets.exe即可启动
 
 ---
 

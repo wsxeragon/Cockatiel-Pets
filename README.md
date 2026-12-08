@@ -66,7 +66,7 @@
 
 ## 🚀 快速启动
 
- 下载full完整包
+> ** 下载full完整包
 
 ### 启动桌宠
 > **Windows 用户便捷方式**：解压后，双击CockatielPets.exe即可启动

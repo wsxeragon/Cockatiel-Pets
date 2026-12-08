@@ -9,8 +9,8 @@
 <img width="200" height="160" alt="showcase_peck_2x" src="https://github.com/user-attachments/assets/a043638a-c24b-4d0d-85c8-8d689d89f1d8" />
 <img width="200" height="160" alt="showcase_sleep_2x" src="https://github.com/user-attachments/assets/fe087442-753e-40a9-a874-cd9da9efb29c" />
 
-<img width="300" height="240" alt="showcase_double_peck" src="https://github.com/user-attachments/assets/4bd4d583-3869-4901-93e1-fa82377e0cf0" />
 <img width="520" height="240" alt="showcase_play_ball" src="https://github.com/user-attachments/assets/88bea984-e16c-4e39-8164-108f8e3bf8f7" />
+<img width="300" height="240" alt="showcase_double_peck" src="https://github.com/user-attachments/assets/4bd4d583-3869-4901-93e1-fa82377e0cf0" />
 
 
 

@@ -1,10 +1,9 @@
-# 🐤 Cockatiel-Pets (玄凤鹦鹉桌面宠物) DEMO版
+# 🐤 Cockatiel-Pets (玄凤鹦鹉桌面宠物) 
 
 一个基于 **Python + PySide6 (Qt)** 开发的软萌像素风玄凤鹦鹉轻量级桌面陪伴宠物。
 
 拥有**透明通道无边框置顶窗口**、**四维心态动力学引擎**、**丰富生物习性微表情**与**心理雷达监视器**。
 
-新手练习作品，缺少精美的美术和流畅的动作
 
 <img width="200" height="160" alt="showcase_hop_2x" src="https://github.com/user-attachments/assets/0cee8dc5-604f-49b7-8610-b6cc49ff7842" />
 <img width="200" height="160" alt="showcase_waddle_2x" src="https://github.com/user-attachments/assets/f83ca119-02c1-4e86-963f-760a52d7d535" />

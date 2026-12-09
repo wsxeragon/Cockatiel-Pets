@@ -719,6 +719,218 @@ def test_fullscreen_hide_toggle_in_menu():
     print("PASS: test_fullscreen_hide_toggle_in_menu")
 
 
+def test_tray_icon_right_click_opens_release_menu():
+    """托盘图标：右键(Context)弹菜单，左键不弹；菜单固定用发布版选项（不含调试注入项）；隐身时仍可用、退出时清理。"""
+    from unittest import mock
+    from PySide6.QtCore import QPoint, QTimer
+    from PySide6.QtWidgets import QSystemTrayIcon, QMenu
+    from cockatiel_window import CockatielWindow
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+
+    pet = CockatielWindow()
+    for t in (pet.main_timer, pet.anim_timer, pet.idle_timer, pet.poop_timer, pet.fullscreen_timer):
+        t.stop()
+    pet.show()
+    app.processEvents()
+    try:
+        assert hasattr(pet, "tray_icon"), "应当初始化托盘图标属性"
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            print("SKIP: test_tray_icon_right_click_opens_release_menu (无系统托盘)")
+            return
+        assert pet.tray_icon is not None, "托盘图标应当创建成功"
+        assert pet.tray_icon.isVisible(), "托盘图标应当显示"
+        assert not pet.tray_icon.icon().isNull(), "托盘图标不能是空图标"
+        assert "右键" in pet.tray_icon.toolTip(), f"工具提示应说明右键用法: {pet.tray_icon.toolTip()}"
+
+        # 1) 右键(Context) -> 弹菜单，且强制发布版选项
+        calls = []
+        with mock.patch.object(CockatielWindow, "show_context_menu", autospec=True,
+                               side_effect=lambda self, pos, prefer_above=False, dev_options=None:
+                               calls.append((prefer_above, dev_options))):
+            pet._tray_menu_last_ms = 0.0
+            pet.on_tray_activated(QSystemTrayIcon.ActivationReason.Context)
+            for _ in range(3):
+                app.processEvents()
+        assert calls == [(True, False)], \
+            f"右键应调用同一份菜单、prefer_above=True 且强制发布版选项，实际: {calls}"
+
+        # 2) 左键单击/双击不弹菜单（避免误触）
+        calls.clear()
+        with mock.patch.object(CockatielWindow, "show_context_menu", autospec=True,
+                               side_effect=lambda self, *a, **k: calls.append(1)):
+            pet._tray_menu_last_ms = 0.0
+            pet.on_tray_activated(QSystemTrayIcon.ActivationReason.Trigger)
+            pet.on_tray_activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+            for _ in range(3):
+                app.processEvents()
+        assert calls == [], f"左键单击/双击不应弹菜单，实际弹了 {len(calls)} 次"
+
+        # 3) 即使在开发模式下，托盘菜单也只有发布版选项（不含调试注入项）
+        seen = []
+
+        class MockMenu(QMenu):
+            def exec(self, *args, **kwargs):
+                seen.clear()
+                seen.extend(a.text() for a in self.actions() if a.text())
+                return None
+
+        with mock.patch("cockatiel_window.QMenu", MockMenu), \
+             mock.patch("cockatiel_window.is_dev_mode", return_value=True), \
+             mock.patch("cockatiel_window.QCursor") as mc:
+            mc.pos.return_value = QPoint(10, 10)
+            pet._popup_tray_menu()
+        assert seen, "托盘菜单应当有内容"
+        debug_keywords = ("禁止随地大小便", "触发拉屎行为", "重置心态为平静", "敲击屏幕边缘", "独轮杂技")
+        leaked = [t for t in seen if any(k in t for k in debug_keywords)]
+        assert not leaked, f"托盘菜单不应出现调试注入项: {leaked}"
+        assert any("心态雷达监视器" in t for t in seen), f"发布版核心项应保留: {seen}"
+        assert any("告别退出" in t for t in seen), f"必须能从托盘退出: {seen}"
+
+        # 4) 全屏隐身态下托盘仍在，可随时打开菜单退出
+        pet.hide()
+        pet._hidden_for_fullscreen = True
+        assert pet.tray_icon.isVisible(), "全屏隐身时托盘图标必须保留（否则无法退出）"
+        pet.show()
+        pet._hidden_for_fullscreen = False
+
+        # 5) 退出离场时托盘图标一并收起
+        pet.start_fly_out_and_quit()
+        assert not pet.tray_icon.isVisible(), "退出时应隐藏托盘图标"
+    finally:
+        pet.is_exiting = False
+        pet.close()
+
+    print("PASS: test_tray_icon_right_click_opens_release_menu")
+
+
+def test_hide_pet_menu_flies_away_and_back():
+    """「隐藏桌宠」勾选后玄凤飞出屏幕并清大便，取消勾选飞回原处；全屏隐身复用同一套逻辑。"""
+    from unittest import mock
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QMenu
+    from cockatiel_window import CockatielWindow
+    from radar_hud import RadarHUD
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+
+    pet = CockatielWindow()
+    for t in (pet.main_timer, pet.anim_timer, pet.idle_timer, pet.poop_timer,
+              pet.fullscreen_timer, pet.fly_timer):
+        t.stop()
+    hud = RadarHUD(pet)
+    pet.set_hud(hud)
+    pet.show()
+    hud.show()
+    app.processEvents()
+
+    def run_flight():
+        guard = 0
+        while pet.is_flying and guard < 500:
+            pet.on_fly_step()
+            guard += 1
+        app.processEvents()
+
+    try:
+        # 1) 隐藏：飞走 -> 窗口藏起来、大便清空、仪表盘收起
+        pet.is_poop_disabled = False
+        pet.spawn_poop_at_tail()
+        pet.spawn_poop_at_tail()
+        app.processEvents()
+        assert len(pet.active_poops) == 2
+
+        pet.hide_pet(by_user=True, animate=True)
+        assert pet._hide_pending is True and pet.is_flying is True, "勾选后应当先播放飞出动画"
+        run_flight()
+        assert pet.is_hidden is True, "飞出结束后应进入隐身状态"
+        assert not pet.isVisible(), "隐身时桌宠窗口必须不可见（等同关闭效果）"
+        assert len(pet.active_poops) == 0, "隐藏桌宠时必须顺手清理大便"
+        assert not hud.isVisible(), "隐藏桌宠时仪表盘也要收起"
+
+        # 2) 取消勾选：飞回原位置，仪表盘恢复
+        origin = QPoint(pet.x(), pet.y())
+        pet.show_pet(by_user=True, animate=True)
+        assert pet.is_hidden is False and pet.is_flying is True, "取消勾选应当飞回来"
+        run_flight()
+        assert pet.isVisible(), "飞回后桌宠应当可见"
+        assert hud.isVisible(), "原本开着的仪表盘应当一并恢复"
+
+        # 3) 全屏隐身复用同一套：先立刻消失（不飞 1.1 秒压游戏），退出全屏再飞回
+        pet.hide_on_fullscreen = True
+        with mock.patch("cockatiel_window.is_fullscreen_app_foreground", return_value=True):
+            pet.on_fullscreen_watch()
+        assert pet.is_hidden and not pet.isVisible(), "全屏时必须立刻隐身"
+        assert pet.is_flying is False, "全屏切进来的瞬间不该慢慢飞（会压游戏掉帧）"
+        assert not hud.isVisible()
+
+        with mock.patch("cockatiel_window.is_fullscreen_app_foreground", return_value=False):
+            pet.on_fullscreen_watch()
+        assert pet.is_hidden is False, "退出全屏应当取消隐身"
+        run_flight()
+        assert pet.isVisible(), "退出全屏后应飞回桌面"
+
+        # 4) 用户主动隐藏期间，全屏巡检不得把他隐藏的桌宠擅自叫回来
+        pet.hide_pet(by_user=True, animate=False)
+        with mock.patch("cockatiel_window.is_fullscreen_app_foreground", return_value=False):
+            pet.on_fullscreen_watch()
+        assert pet.is_hidden and not pet.isVisible(), "用户主动隐藏不应被全屏巡检打断"
+        pet.show_pet(by_user=True, animate=False)
+
+        # 5) 菜单里有这个可勾选项，勾选状态跟随隐藏状态
+        seen = []
+
+        class MockMenu(QMenu):
+            def exec(self, *a, **k):
+                seen.clear()
+                seen.extend(self.actions())
+                for act in self.actions():
+                    if "隐藏桌宠" in act.text():
+                        act.setChecked(True)   # 模拟用户点击（Qt 会自己翻转勾选态）
+                        return act
+                return None
+
+        with mock.patch("cockatiel_window.QMenu", MockMenu):
+            pet.show_context_menu(QPoint(10, 10), include_quit=False)
+        items = [a for a in seen if "隐藏桌宠" in a.text()]
+        assert items, f"菜单里应当有「隐藏桌宠」: {[a.text() for a in seen if a.text()]}"
+        assert items[0].isCheckable(), "「隐藏桌宠」必须是可勾选项"
+        assert items[0].text() == "🙈 隐藏桌宠", f"菜单名应就叫「隐藏桌宠」，实际: {items[0].text()}"
+        texts = [a.text() for a in seen if a.text()]
+        assert not any("告别退出" in t for t in texts), \
+            f"桌宠本体右键菜单不该再有「告别退出」（改由托盘菜单退出）: {texts}"
+        assert pet._hide_pending is True, "菜单勾选后应开始飞出流程"
+        assert pet.is_flying is True, "从菜单隐藏同样要飞走"
+        run_flight()
+        assert pet._hidden_by_user is True and not pet.isVisible(), "飞走后应进入用户隐藏状态"
+
+        # 6) 托盘菜单仍然保留「告别退出」，否则隐藏后就没有退出入口了
+        tray_texts = []
+
+        class TrayMockMenu(QMenu):
+            def exec(self, *a, **k):
+                tray_texts.clear()
+                tray_texts.extend(x.text() for x in self.actions() if x.text())
+                return None
+
+        with mock.patch("cockatiel_window.QMenu", TrayMockMenu):
+            pet.show_context_menu(QPoint(10, 10))   # include_quit 默认 True（托盘用）
+        assert any("告别退出" in t for t in tray_texts), f"托盘菜单必须保留退出入口: {tray_texts}"
+        assert any("隐藏桌宠" in t for t in tray_texts), f"托盘菜单也应有隐藏桌宠: {tray_texts}"
+    finally:
+        pet.is_exiting = False
+        pet._hidden_by_user = False
+        pet._hidden_for_fullscreen = False
+        pet.show()
+        hud.close()
+        pet.close()
+
+    print("PASS: test_hide_pet_menu_flies_away_and_back")
+
+
 def test_head_chin_hit_zone():
     app = QApplication.instance()
     if app is None:
@@ -915,7 +1127,7 @@ def test_updater_version_and_integration():
     from config import APP_VERSION
 
     # 1. 验证版本号纯数字定义（无 V 前缀）
-    assert APP_VERSION == "0.1.3", f"APP_VERSION should be '0.1.3', got {APP_VERSION}"
+    assert APP_VERSION == "0.1.4", f"APP_VERSION should be '0.1.4', got {APP_VERSION}"
     assert not APP_VERSION.lower().startswith("v"), "APP_VERSION must NOT start with 'v' or 'V'!"
 
     # 2. 验证多形态版本号解析与比较（严格去除 V / v，纯数字比较）
@@ -1393,6 +1605,8 @@ if __name__ == "__main__":
     test_fullscreen_app_hides_pet_and_hud()
     test_repaints_only_when_something_changed()
     test_fullscreen_hide_toggle_in_menu()
+    test_tray_icon_right_click_opens_release_menu()
+    test_hide_pet_menu_flies_away_and_back()
     test_head_chin_hit_zone()
     test_sleep_unmirrored_z_both_directions()
     test_head_pet_probabilistic_preen_flow()

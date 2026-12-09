@@ -8,7 +8,8 @@ from typing import Dict, Optional
 
 from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRect
 from PySide6.QtGui import QPixmap, QPainter, QCursor, QAction, QTransform, QIcon, QColor, QPolygon, QPen
-from PySide6.QtWidgets import QWidget, QMenu, QApplication, QToolTip, QMessageBox, QProgressDialog
+from PySide6.QtWidgets import (QWidget, QMenu, QApplication, QToolTip, QMessageBox,
+                               QProgressDialog, QSystemTrayIcon)
 
 from models import MoodDynamics, BehaviorType, BEHAVIOR_CATALOG, BehaviorDef, EXCITED_BEHAVIORS, STAGE_STUNT_BEHAVIORS, SELF_AMUSEMENT_BEHAVIORS
 from config import (get_base_dir, is_dev_mode, is_poop_disabled, set_poop_disabled,
@@ -135,11 +136,16 @@ class CockatielWindow(QWidget):
         self.poop_timer.timeout.connect(self.on_poop_timer_tick)
         self._schedule_next_poop()
 
-        # 全屏应用巡检 (2s)：全屏游戏/全屏视频期间自动隐身，退出后原样回来。
-        # 置顶窗口压在游戏画面上会让游戏失去独立翻转(MPO)，是掉帧的主要来源。
+        # 隐身状态（统一用于"用户主动隐藏"与"全屏自动隐身"）
+        # 效果与关闭程序一致：桌宠飞出屏幕、清空大便、清掉仪表盘，托盘图标仍留着以便叫回来。
         self.hide_on_fullscreen: bool = is_hide_on_fullscreen()
-        self._hidden_for_fullscreen: bool = False
-        self._hud_visible_before_fullscreen: bool = False
+        self._hidden_for_fullscreen: bool = False   # 因全屏应用而隐身（退出全屏自动飞回）
+        self._hidden_by_user: bool = False          # 用户从菜单主动隐藏（要手动取消勾选才飞回）
+        self._hide_pending: bool = False            # 正在执行"飞出屏幕"的收尾动画
+        self._hidden_pos: Optional[QPointF] = None  # 隐身前的位置，飞回来时落回原处
+        self._hud_visible_before_hide: bool = False
+        self._hide_reason_is_user: bool = True
+        self._hide_animate: bool = False
         self.fullscreen_timer = QTimer(self)
         self.fullscreen_timer.timeout.connect(self.on_fullscreen_watch)
         self.fullscreen_timer.start(2000)
@@ -181,6 +187,9 @@ class CockatielWindow(QWidget):
         # 若开启开机飞入动画，立即执行屏幕外入场飞行动力学
         if start_with_fly_in:
             self.start_fly_in()
+
+        # 任务栏托盘图标（右键单击打开与桌宠右键一致的菜单；隐藏/全屏隐身时仍可退出）
+        self.init_tray_icon()
 
     def get_screen_rect(self, use_available: bool = True) -> QRect:
         """获取桌宠当前所在屏幕的可视安全矩形 (适配多显示器与Windows任务栏)"""
@@ -317,15 +326,195 @@ class CockatielWindow(QWidget):
     def set_hud(self, hud):
         self.hud_window = hud
 
-    def _restore_after_fullscreen(self):
-        """从"全屏隐身"状态恢复：桌宠与（原本开着的）仪表盘重新显示。"""
+    # ---------------- 任务栏托盘图标 ----------------
+    def init_tray_icon(self):
+        """在任务栏右下角创建托盘图标：鼠标右键单击即弹出菜单（发布版选项，不含调试项）。"""
+        self.tray_icon = None
+        self._tray_menu_opening = False   # 防止双击/连点重复弹出菜单
+        self._tray_menu_last_ms = 0.0
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = self.windowIcon()
+        if icon.isNull():
+            icon_path = os.path.join(get_base_dir(), "assets", "cockatiel.ico")
+            if os.path.exists(icon_path):
+                icon = QIcon(icon_path)
+        self.tray_icon = QSystemTrayIcon(icon, self)
+        self.tray_icon.setToolTip("玄凤桌宠 · 右键单击打开菜单")
+        self.tray_icon.activated.connect(self.on_tray_activated)
+        app = QApplication.instance()
+        if app is not None:
+            # 任何退出路径（更新重启/异常退出）都收掉图标，避免任务栏留下幽灵图标
+            app.aboutToQuit.connect(self._hide_tray_icon)
+        self.tray_icon.show()
+
+    def _hide_tray_icon(self):
+        if getattr(self, "tray_icon", None):
+            self.tray_icon.hide()
+
+    def on_tray_activated(self, reason):
+        """托盘图标被右键单击(Context)时弹出菜单。
+
+        左键单击/双击不弹菜单：托盘图标只是"入口图标"，避免误触。
+        注意：Qt 在 Windows 上未设置 setContextMenu 时，右键会以 Context 原因发出 activated。
+        """
+        if reason != QSystemTrayIcon.Context:
+            return
+        # 右键偶尔会连发，做个时间窗去重
+        now = time.monotonic()
+        if self._tray_menu_opening or (now - self._tray_menu_last_ms) < 0.3:
+            return
+        self._tray_menu_last_ms = now
+        self._tray_menu_opening = True
+        # 用定时器错开本次点击事件，避免菜单刚弹出就被随后的鼠标释放关掉
+        QTimer.singleShot(0, self._popup_tray_menu)
+
+    def _popup_tray_menu(self):
+        try:
+            if getattr(self, "is_exiting", False):
+                return
+            pos = QCursor.pos()
+            # 托盘菜单固定使用"发布版"那一套选项（不含调试注入项），
+            # 从图标处向上弹出，避免盖住任务栏或溢出屏幕底部。
+            self.show_context_menu(pos, prefer_above=True, dev_options=False)
+        finally:
+            self._tray_menu_opening = False
+
+    @property
+    def is_hidden(self) -> bool:
+        """桌宠是否处于隐身状态（用户主动隐藏 或 全屏自动隐身）。"""
+        return self._hidden_for_fullscreen or self._hidden_by_user
+
+    def _dismiss_all_poop_now(self) -> int:
+        """立即清掉场上所有大便窗（不做星芒消散动画），用于隐身前的打扫。"""
+        poops = list(self.active_poops)
+        self.active_poops.clear()
+        for poop in poops:
+            try:
+                poop.close()
+            except Exception:
+                pass
+        return len(poops)
+
+    def hide_pet(self, by_user: bool = True, animate: bool = True):
+        """隐身：效果与关闭程序一致——清大便、收仪表盘、玄凤飞出屏幕。
+
+        by_user=True 时记录为用户主动隐藏（需手动取消勾选才回来）；
+        by_user=False 表示全屏巡检触发，退出全屏自动飞回。
+        animate=False 用于全屏游戏刚切入的那一刻：桌宠必须立刻消失，
+        不能在游戏画面上慢慢飞 1.3 秒（否则又变成置顶窗口压在游戏上）。
+        """
+        if self.is_exiting or self.is_hidden or self._hide_pending:
+            return False
+
+        # 1. 打扫桌面：大便窗也是置顶浮窗，留着会继续压在游戏/桌面上
+        cleaned = self._dismiss_all_poop_now()
+
+        # 2. 收掉仪表盘，并记住它原来是不是开着的
+        self._hud_visible_before_hide = bool(self.hud_window and self.hud_window.isVisible())
+        if self.hud_window:
+            self.hud_window.hide()
+
+        # 3. 记住当前位置，回来时落回原处
+        self._hidden_pos = QPointF(float(self.x()), float(self.y()))
+
+        if by_user:
+            flag_text = "已隐藏桌宠，玄凤飞走啦（托盘右键可叫回来）"
+        else:
+            flag_text = "检测到全屏应用，桌宠已隐身（退出全屏自动飞回）"
+        self.last_feedback = (f"{flag_text}；顺手清理了 {cleaned} 坨便便" if cleaned else flag_text)
+        if self.hud_window:
+            self.hud_window.update_view()
+
+        # 隐藏标记等飞完再真正置位：飞行途中各定时器不能被"隐身守卫"掐掉，否则动画会卡住
+        self._hide_pending = True
+        self._hide_reason_is_user = bool(by_user)
+        self._hide_animate = bool(animate and self.isVisible())
+        feedback_text = self.last_feedback
+
+        if self._hide_animate:
+            # 起飞前先把正在进行的其它飞行/动作收干净，避免状态打架
+            self.fly_timer.stop()
+            self.is_flying = False
+            self.is_dragging = False
+            self.start_fly_out_and_hide()
+        else:
+            self._finish_hiding()
+        # switch_behavior 会用自己的文案覆盖状态栏，这里补回"隐藏 + 清理了几坨"的完整说明
+        self.last_feedback = feedback_text
+        return True
+
+    def _finish_hiding(self):
+        """隐身收尾：把隐身标记置位并隐藏窗口（飞出动画结束时调用）。"""
+        self._hide_pending = False
+        if getattr(self, "_hide_reason_is_user", True):
+            self._hidden_by_user = True
+            self._hidden_for_fullscreen = False
+        else:
+            self._hidden_for_fullscreen = True
+            self._hidden_by_user = False
+        self.hide()
+
+    def show_pet(self, by_user: bool = True, animate: bool = True, reason: str = ""):
+        """取消隐身：玄凤从屏幕外飞回原位置，仪表盘若原本开着也一并恢复。"""
+        # 飞出动画进行到一半时又取消勾选，也要能立刻掉头飞回来
+        if not (self.is_hidden or self._hide_pending):
+            return False
         self._hidden_for_fullscreen = False
+        self._hidden_by_user = False
+        self._hide_pending = False
+
         self.show()
-        if self.hud_window and self._hud_visible_before_fullscreen:
+        # 若正好卡在飞出动画里，先把飞行状态收掉，否则 start_fly_in 会因 is_flying 直接返回
+        self.fly_timer.stop()
+        self.is_flying = False
+        if animate:
+            target = self._hidden_pos if self._hidden_pos is not None else None
+            self.start_fly_in(target_pos=target)
+            tip = "被主人叫回来啦，玄凤飞回桌面~"
+        else:
+            if self._hidden_pos is not None:
+                self.safe_move(int(self._hidden_pos.x()), int(self._hidden_pos.y()), margin=10)
+            tip = "桌宠回来啦~"
+        self.last_feedback = reason or tip
+
+        if self.hud_window and self._hud_visible_before_hide:
             self.hud_window.show()
+        return True
+
+    def start_fly_out_and_hide(self):
+        """隐身用的飞出屏幕动画：飞完只隐藏窗口，不退出程序。"""
+        rect = self.get_screen_rect(use_available=True)
+        w, h = self.width(), self.height()
+        cur_x, cur_y = float(self.x()), float(self.y())
+
+        self.fly_start_pos = QPointF(cur_x, cur_y)
+        mid_screen_x = (rect.left() + rect.right()) / 2.0
+        fly_dir = 1 if cur_x < mid_screen_x else -1
+        out_x = cur_x + fly_dir * random.randint(180, 360)
+        out_y = float(rect.top() - h - random.randint(40, 80))
+        self.fly_target_pos = QPointF(out_x, out_y)
+
+        self.facing_direction = 1 if out_x > cur_x else -1
+        self.waddle_direction = self.facing_direction
+
+        c_x = (cur_x + out_x) / 2.0
+        c_y = min(cur_y, out_y) - random.randint(40, 80)
+        self.fly_control_pos = QPointF(c_x, c_y)
+
+        self.is_flying = True
+        self.flight_purpose = "fly_out_hide"
+        self.fly_duration = 1.1
+        self.fly_progress = 0.0
+        self.switch_behavior(BEHAVIOR_CATALOG[BehaviorType.IDLE_FLY], 2.0, "主人要清静一会儿，玄凤识相地飞走~")
+        self.fly_timer.start(25)
+
+    def _restore_after_fullscreen(self):
+        """从"全屏隐身"状态恢复：玄凤飞回原处，原本开着的仪表盘也恢复。"""
+        self.show_pet(by_user=False, animate=True, reason="已退出全屏应用，桌宠飞回来啦~")
 
     def on_fullscreen_watch(self):
-        """每 2 秒巡检前台：全屏应用（游戏/全屏视频）期间隐身，退出后原样恢复。
+        """每 2 秒巡检前台：全屏应用（游戏/全屏视频）期间隐身，退出后飞回。
 
         置顶窗口压在无边框全屏的游戏上会让它失去独立翻转(MPO)，每帧多一次桌面合成；
         同时任何新窗口都有抢走键鼠焦点的风险。全屏时干脆让桌宠和仪表盘都躲开。
@@ -334,26 +523,24 @@ class CockatielWindow(QWidget):
         if getattr(self, "is_exiting", False):
             return
 
-        # 用户关掉了自动隐藏：若之前已经藏起来，立刻放回来
+        # 用户关掉了自动隐藏：若之前因全屏藏起来，立刻叫回来
         if not self.hide_on_fullscreen:
             if self._hidden_for_fullscreen:
-                self._restore_after_fullscreen()
-                self.last_feedback = "已关闭全屏自动隐藏，桌宠回来啦~"
+                self.show_pet(by_user=False, animate=True,
+                              reason="已关闭全屏自动隐藏，桌宠飞回来啦~")
+            return
+
+        # 用户自己主动隐藏着的，全屏巡检不要插手
+        if self._hidden_by_user or self._hide_pending:
             return
 
         in_fullscreen = is_fullscreen_app_foreground(exclude_pid=os.getpid())
 
         if in_fullscreen and not self._hidden_for_fullscreen:
-            self._hidden_for_fullscreen = True
-            self._hud_visible_before_fullscreen = bool(
-                self.hud_window and self.hud_window.isVisible())
-            if self.hud_window:
-                self.hud_window.hide()
-            self.hide()
-            self.last_feedback = "检测到全屏应用，桌宠已临时隐身（退出全屏自动回来）"
+            # 游戏刚切进全屏的这一刻必须"立刻消失"，不能慢慢飞走（那 1.1 秒又是置顶窗口压游戏）
+            self.hide_pet(by_user=False, animate=False)
         elif not in_fullscreen and self._hidden_for_fullscreen:
             self._restore_after_fullscreen()
-            self.last_feedback = "已退出全屏应用，桌宠回来啦~"
 
 
     def get_config_path(self) -> str:
@@ -600,7 +787,7 @@ class CockatielWindow(QWidget):
 
     def on_idle_tick(self):
         """待机微动画：呼吸 / 眨眼 / 冠羽，事件驱动、间隔随机。"""
-        if self._hidden_for_fullscreen:
+        if self.is_hidden:
             return
         if self.current_behavior.code != BehaviorType.IDLE_BLINK:
             return
@@ -1373,8 +1560,8 @@ class CockatielWindow(QWidget):
         """定期巡检排便生理状态 (每 5 秒)"""
         if self.is_poop_disabled:
             return
-        if self._hidden_for_fullscreen:
-            # 全屏应用中不触发排便，等退回桌面再说（便意模型用的是绝对时间，不会丢）
+        if self.is_hidden:
+            # 隐身期间不触发排便，等回来再说（便意模型用的是绝对时间，不会丢）
             return
         if self.is_dragging or self.is_flying:
             return
@@ -1413,8 +1600,8 @@ class CockatielWindow(QWidget):
         """在尾部排泄口位置生成大便实体悬浮窗并重置便意概率"""
         if self.is_poop_disabled:
             return
-        if self._hidden_for_fullscreen:
-            # 全屏应用中：绝不新建置顶窗口（会压到游戏画面上并可能抢焦点）
+        if self.is_hidden:
+            # 隐身期间：绝不新建置顶窗口（会压到游戏画面上并可能抢焦点）
             return
 
         # 鸟面向左 (-1) 时，泄殖腔在右侧；面向右 (1) 时在左侧 (适配 26x22 紧凑马赛克大便)
@@ -1794,7 +1981,7 @@ class CockatielWindow(QWidget):
 
     def on_anim_frame_step(self):
         """动画帧步进"""
-        if self._hidden_for_fullscreen:
+        if self.is_hidden:
             return
         frames = self.current_behavior.frames
         intervals = getattr(self.current_behavior, 'frame_intervals_ms', None)
@@ -2040,8 +2227,8 @@ class CockatielWindow(QWidget):
 
     def on_main_tick(self):
         """主业务循环 (100ms)"""
-        if self._hidden_for_fullscreen:
-            # 全屏应用期间整体暂停：不重绘、不移动、不切行为，退出全屏直接续上
+        if self.is_hidden:
+            # 隐身期间整体暂停：不重绘、不移动、不切行为，回来直接续上
             return
         now = time.time()
         # 1. 心态动力学更新与衰减
@@ -2429,7 +2616,8 @@ class CockatielWindow(QWidget):
             else:
                 self.handle_touch_body()
         elif event.button() == Qt.RightButton:
-            self.show_context_menu(event.globalPosition().toPoint())
+            # 桌宠本体的右键菜单不放"告别退出"（改由托盘右键退出），避免手滑把桌宠点没了
+            self.show_context_menu(event.globalPosition().toPoint(), include_quit=False)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -2641,6 +2829,18 @@ class CockatielWindow(QWidget):
             return
         self.is_exiting = True
 
+        # 托盘图标随程序一起消失，避免退出后残留幽灵图标
+        if getattr(self, "tray_icon", None):
+            self.tray_icon.hide()
+
+        # 全屏隐身态下桌宠本身不可见：飞出动画看了也白看，直接从托盘菜单点退出就干脆利落地走
+        if self.is_hidden:
+            self.hide()
+            if hasattr(self, "_on_fly_out_finished"):
+                self._on_fly_out_finished()
+            else:
+                QApplication.quit()
+            return
         # 若在睡眠中则立刻唤醒
         if self.current_behavior.code in (BehaviorType.REST_SLEEP, BehaviorType.REST_FALL_ASLEEP):
             self.wake_up("跟主人告别，准备飞走~")
@@ -2709,6 +2909,11 @@ class CockatielWindow(QWidget):
                     QApplication.quit()
                 return
 
+            if self.flight_purpose == "fly_out_hide":
+                # 隐身用：飞离屏幕后只是把窗口藏起来，进程继续留着
+                self._finish_hiding()
+                return
+
             if self.flight_purpose == "fly_in":
                 # 飞入屏幕安全降落
                 self.safe_move(int(self.fly_target_pos.x()), int(self.fly_target_pos.y()), margin=10)
@@ -2770,7 +2975,13 @@ class CockatielWindow(QWidget):
         else:
             self.safe_move(int(bx), int(by), margin=5)
 
-    def show_context_menu(self, global_pos: QPoint):
+    def show_context_menu(self, global_pos: QPoint, prefer_above: bool = False,
+                          dev_options: Optional[bool] = None, include_quit: bool = True):
+        """右键菜单。
+
+        dev_options=None 按当前模式判定；False 强制用发布版菜单（托盘图标用）。
+        include_quit=False 时不放"告别退出"（桌宠本身的右键菜单用，改由托盘菜单退出）。
+        """
         menu = QMenu(self)
         menu.setStyleSheet("""
             QMenu {
@@ -2784,7 +2995,7 @@ class CockatielWindow(QWidget):
                 color: #181926;
             }
         """)
-        dev_mode = is_dev_mode()
+        dev_mode = is_dev_mode() if dev_options is None else bool(dev_options)
 
         # 1. 仪表盘开关
         act_hud = menu.addAction("📊 开启/关闭 心态雷达监视器")
@@ -2874,10 +3085,25 @@ class CockatielWindow(QWidget):
         menu.addSeparator()
         # 6. 检查更新
         act_check_update = menu.addAction(f"🚀 检查更新 (当前 {APP_VERSION})...")
-        # 7. 退出
-        act_quit = menu.addAction("❌ 告别退出")
+        # 7. 隐藏桌宠：勾选后玄凤飞离屏幕、顺手清掉大便，效果和关掉程序一样，只是进程留着
+        act_hide_pet = menu.addAction("🙈 隐藏桌宠")
+        act_hide_pet.setCheckable(True)
+        act_hide_pet.setChecked(self.is_hidden)
+        # 8. 退出（只在托盘菜单里给：桌宠本身的右键菜单不放退出，避免手滑）
+        act_quit = menu.addAction("❌ 告别退出") if include_quit else None
 
-        res = menu.exec(global_pos)
+        # 托盘菜单从任务栏向上弹出：先量好尺寸再把菜单整体放到图标上方，避免溢出屏幕底部
+        popup_pos = global_pos
+        if prefer_above:
+            menu.ensurePolished()
+            size = menu.sizeHint()
+            screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+            popup_pos = QPoint(global_pos.x() - size.width(), global_pos.y() - size.height())
+            popup_pos.setX(max(avail.left() + 4, min(avail.right() - size.width() - 4, popup_pos.x())))
+            popup_pos.setY(max(avail.top() + 4, min(avail.bottom() - size.height() - 4, popup_pos.y())))
+
+        res = menu.exec(popup_pos)
         if res == act_hud:
             if self.hud_window:
                 if self.hud_window.isVisible():
@@ -2912,6 +3138,17 @@ class CockatielWindow(QWidget):
         elif res == act_clean_poop:
             count = self.clean_all_poop("右键菜单触发：一键铲屎！")
             tip_msg = f"🧹 已清理 {count} 坨便便，桌面干干净净！" if count > 0 else "✨ 桌面很干净，没有便便需要清理哦~"
+            QToolTip.showText(global_pos, tip_msg, self)
+        elif res == act_hide_pet:
+            # 勾选状态由菜单自己翻转，这里以 isChecked() 为准
+            if act_hide_pet.isChecked():
+                self.hide_pet(by_user=True, animate=True)
+                tip_msg = "🙈 桌宠已隐藏，玄凤飞出屏幕啦（托盘右键可叫回来）"
+            else:
+                self.show_pet(by_user=True, animate=True)
+                tip_msg = "🐤 玄凤飞回来啦~"
+            if self.hud_window:
+                self.hud_window.update_view()
             QToolTip.showText(global_pos, tip_msg, self)
         elif res == act_hide_fullscreen:
             # 勾选状态由菜单自己翻转，这里以 isChecked() 为准，避免二次取反
@@ -2998,7 +3235,7 @@ class CockatielWindow(QWidget):
             self.switch_behavior(BEHAVIOR_CATALOG[BehaviorType.IDLE_BLINK], 3.0, "心态平复回原点")
         elif res == act_check_update:
             self.check_for_updates()
-        elif res == act_quit:
+        elif act_quit is not None and res == act_quit:
             self.start_fly_out_and_quit()
 
     def paintEvent(self, event):

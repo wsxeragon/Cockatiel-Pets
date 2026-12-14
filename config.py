@@ -99,6 +99,40 @@ def is_hide_on_fullscreen() -> bool:
             pass
     return True
 
+def get_cleaned_poop_count() -> int:
+    """读取累计铲屎数量 (默认 0)，只统计鼠标点击大便与一键铲屎。"""
+    cfg_file = get_config_path()
+    if cfg_file.exists():
+        try:
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            value = data.get("cleaned_poop_count", 0)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                return value
+        except Exception:
+            pass
+    return 0
+
+
+def set_cleaned_poop_count(count: int) -> None:
+    """保存累计铲屎数量；值没变化就不写盘，避免无谓的磁盘 I/O。"""
+    count = max(0, int(count))
+    cfg_file = get_config_path()
+    data = {}
+    if cfg_file.exists():
+        try:
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    if data.get("cleaned_poop_count") == count:
+        return
+    data["cleaned_poop_count"] = count
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(cfg_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
 def set_hide_on_fullscreen(hide: bool) -> None:
     """保存"全屏时自动隐身"配置至 assets/app_config.json"""
     cfg_file = get_config_path()

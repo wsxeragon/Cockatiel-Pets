@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QWidget, QMenu, QApplication, QToolTip, QMessageB
 
 from models import MoodDynamics, BehaviorType, BEHAVIOR_CATALOG, BehaviorDef, EXCITED_BEHAVIORS, STAGE_STUNT_BEHAVIORS, SELF_AMUSEMENT_BEHAVIORS
 from config import (get_base_dir, is_dev_mode, is_poop_disabled, set_poop_disabled,
-                    is_hide_on_fullscreen, set_hide_on_fullscreen)
+                    is_hide_on_fullscreen, set_hide_on_fullscreen,
+                    get_cleaned_poop_count, set_cleaned_poop_count)
 from fullscreen_watch import is_fullscreen_app_foreground
 from autostart import is_auto_start_supported, is_auto_start_enabled, set_auto_start
 from updater import CheckUpdateWorker, DownloadUpdateWorker, launch_updater_and_exit, APP_VERSION
@@ -129,6 +130,8 @@ class CockatielWindow(QWidget):
 
         # 随地大小便动力学与实体管理 (前30分钟概率为0，30~60分钟概率从0线性增至100%)
         self.active_poops: List[PoopItemWindow] = []
+        # 累计铲屎数：只统计"鼠标点击大便"和"一键铲屎"，持久化到配置，重启不清零
+        self.cleaned_poop_count: int = get_cleaned_poop_count()
         self.is_poop_disabled: bool = is_poop_disabled()
         self.last_poop_time: float = time.time()
         self.next_poop_target_time: float = self.last_poop_time + 3600.0
@@ -1626,6 +1629,11 @@ class CockatielWindow(QWidget):
     def _on_poop_cleaned(self, poop: PoopItemWindow):
         if poop in self.active_poops:
             self.active_poops.remove(poop)
+        # 每一坨被真正清掉就 +1，并写回配置（值没变时 set 函数内部会跳过写盘）。
+        # 这里同时覆盖"鼠标点击大便"和"一键铲屎"两条路径；
+        # 隐身时 _dismiss_all_poop_now 是直接 close，不走这个回调，所以不计入。
+        self.cleaned_poop_count += 1
+        set_cleaned_poop_count(self.cleaned_poop_count)
         if getattr(self, '_cleaning_all_remaining', 0) > 0:
             self._cleaning_all_remaining -= 1
         else:

@@ -88,9 +88,9 @@ class RadarHUD(QWidget):
         self.state_label.setStyleSheet("color: #89b4fa; font-size: 13px;")
         layout.addWidget(self.state_label)
 
-        self.last_event_label = QLabel("最新事件: 初始就绪")
-        self.last_event_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
-        layout.addWidget(self.last_event_label)
+        self.poop_count_label = QLabel("您已经铲了 0 坨便便了！")
+        self.poop_count_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        layout.addWidget(self.poop_count_label)
 
         # 雷达图渲染画布区域
         self.radar_canvas = RadarCanvas(self.pet.mood)
@@ -218,13 +218,13 @@ class RadarHUD(QWidget):
     def on_idle_charge_clicked(self):
         self.pet.mood.excitement = min(100.0, self.pet.mood.excitement + 35.0)
         self.pet.mood.comfort = max(10.0, self.pet.mood.comfort - 15.0)
-        self.last_event_label.setText("最新事件: 注入长时闲置冲动 (+精力)")
+        self.pet.last_feedback = "注入长时闲置冲动 (+精力)"
 
     def on_force_dance_clicked(self):
         self.pet.mood.excitement = 95.0
         self.pet.mood.comfort = 40.0
         self.pet.mood.fright = 0.0
-        self.last_event_label.setText("最新事件: 兴奋值拉满至 95")
+        self.pet.last_feedback = "兴奋值拉满至 95"
 
     def _poop_toggle_text(self) -> str:
         if self.pet.is_poop_disabled:
@@ -315,11 +315,11 @@ class RadarHUD(QWidget):
 
     def on_force_sleep_clicked(self):
         self.pet.force_sleep("控制面板注入：疲劳度拉满至 100，直接进入睡眠")
-        self.last_event_label.setText("最新事件: 强制睡眠 (疲劳拉满至 100)")
+        self.pet.last_feedback = "强制睡眠 (疲劳拉满至 100)"
 
     def on_clear_fatigue_clicked(self):
         self.pet.clear_fatigue("控制面板注入：疲劳度已直接清空！")
-        self.last_event_label.setText("最新事件: 清空疲劳 (疲劳归零)")
+        self.pet.last_feedback = "清空疲劳 (疲劳归零)"
 
     @staticmethod
     def _set_label(label, text: str):
@@ -339,7 +339,7 @@ class RadarHUD(QWidget):
         # 10 秒内才显示一位小数；否则整数秒（否则这个标签每秒要重绘 10 次）
         rem_txt = f"{rem_t:.1f}" if rem_t < 10.0 else f"{rem_t:.0f}"
         self._set_label(self.state_label, f"当前行为: <b>{curr_b.name_cn}</b> (剩余 {rem_txt}s)")
-        self._set_label(self.last_event_label, f"最新事件: {self.pet.last_feedback}")
+        self._set_label(self.poop_count_label, f"您已经铲了 {self.pet.cleaned_poop_count} 坨便便了！")
         self._set_label(self.fatigue_label, f"疲劳 {m.fatigue:.1f} / 100")
 
         bar_val = round(m.fatigue)

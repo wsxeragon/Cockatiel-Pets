@@ -1278,14 +1278,16 @@ def test_poop_behavior_flow():
     assert pet.current_behavior.code == BehaviorType.IDLE_BLINK
     assert "轻松舒爽" in pet.last_feedback
 
-    # 4. 验证点击清理动画
+    # 4. 验证点击清理动画（计数写盘 mock 掉，避免污染真实配置）
+    from unittest import mock as _mock
     cleaned_signals = []
     spawned_poop.cleaned.connect(lambda obj: cleaned_signals.append(obj))
-    spawned_poop.start_cleanup()
-    assert spawned_poop.state == "clean"
-    # 模拟 4 帧清理闪烁
-    for _ in range(4):
-        spawned_poop._on_clean_tick()
+    with _mock.patch("cockatiel_window.set_cleaned_poop_count"):
+        spawned_poop.start_cleanup()
+        assert spawned_poop.state == "clean"
+        # 模拟 4 帧清理闪烁
+        for _ in range(4):
+            spawned_poop._on_clean_tick()
     assert len(cleaned_signals) == 1
     assert spawned_poop not in pet.active_poops
 
@@ -1344,32 +1346,35 @@ def test_poop_behavior_flow():
     assert pet.get_poop_probability() == 1.0
 
     # 7. 验证一键铲屎 (clean_all_poop) 清理屏幕上所有大便
-    p1 = PoopItemWindow(100, 100)
-    p2 = PoopItemWindow(200, 100)
-    p3 = PoopItemWindow(300, 100)
-    pet.active_poops.extend([p1, p2, p3])
-    p1.cleaned.connect(pet._on_poop_cleaned)
-    p2.cleaned.connect(pet._on_poop_cleaned)
-    p3.cleaned.connect(pet._on_poop_cleaned)
-    assert len(pet.active_poops) == 3
+    # 计数写盘挡掉，避免这个老用例污染用户真实 app_config.json
+    from unittest import mock as _mock
+    with _mock.patch("cockatiel_window.set_cleaned_poop_count"):
+        p1 = PoopItemWindow(100, 100)
+        p2 = PoopItemWindow(200, 100)
+        p3 = PoopItemWindow(300, 100)
+        pet.active_poops.extend([p1, p2, p3])
+        p1.cleaned.connect(pet._on_poop_cleaned)
+        p2.cleaned.connect(pet._on_poop_cleaned)
+        p3.cleaned.connect(pet._on_poop_cleaned)
+        assert len(pet.active_poops) == 3
 
-    cleaned_count = pet.clean_all_poop("测试一键铲屎")
-    assert cleaned_count == 3
-    assert p1.state == "clean"
-    assert p2.state == "clean"
-    assert p3.state == "clean"
+        cleaned_count = pet.clean_all_poop("测试一键铲屎")
+        assert cleaned_count == 3
+        assert p1.state == "clean"
+        assert p2.state == "clean"
+        assert p3.state == "clean"
 
-    # 推进 4 帧清理闪烁
-    for _ in range(4):
-        p1._on_clean_tick()
-        p2._on_clean_tick()
-        p3._on_clean_tick()
-    assert len(pet.active_poops) == 0
-    assert "已清理桌面 3 坨便便" in pet.last_feedback
+        # 推进 4 帧清理闪烁
+        for _ in range(4):
+            p1._on_clean_tick()
+            p2._on_clean_tick()
+            p3._on_clean_tick()
+        assert len(pet.active_poops) == 0
+        assert "已清理桌面 3 坨便便" in pet.last_feedback
 
-    # 桌面没有便便时再次调用 clean_all_poop
-    assert pet.clean_all_poop() == 0
-    assert "没有便便需要清理" in pet.last_feedback
+        # 桌面没有便便时再次调用 clean_all_poop
+        assert pet.clean_all_poop() == 0
+        assert "没有便便需要清理" in pet.last_feedback
 
     # 清理关闭窗口
     pet.close()
@@ -1593,6 +1598,90 @@ def test_startup_fly_in_and_exit_fly_out_flow():
     pet.close()
     print("PASS: test_startup_fly_in_and_exit_fly_out_flow")
 
+
+def test_cleaned_poop_counter_persists():
+    """累计铲屎数：点击大便与一键铲屎都计数，隐身清理不计；仪表盘显示该数并可跨重启恢复。"""
+    import tempfile
+    from pathlib import Path
+    from unittest import mock
+    from PySide6.QtWidgets import QApplication
+    from cockatiel_window import CockatielWindow
+    from radar_hud import RadarHUD
+    import config
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = Path(td) / "app_config.json"
+        # 用临时配置隔离，不碰用户真实的 app_config.json
+        with mock.patch("config.get_config_path", return_value=cfg), \
+             mock.patch("cockatiel_window.get_cleaned_poop_count",
+                        side_effect=config.get_cleaned_poop_count), \
+             mock.patch("cockatiel_window.set_cleaned_poop_count",
+                        side_effect=config.set_cleaned_poop_count):
+
+            assert config.get_cleaned_poop_count() == 0, "默认计数应为 0"
+            config.set_cleaned_poop_count(7)
+            assert config.get_cleaned_poop_count() == 7, "计数应写入并读回"
+            config.set_cleaned_poop_count(7)
+            assert cfg.read_text(encoding="utf-8").count("cleaned_poop_count") == 1, "值不变不应重复写盘"
+            config.set_cleaned_poop_count(0)
+
+            pet = CockatielWindow(start_with_fly_in=False)
+            for t in (pet.main_timer, pet.anim_timer, pet.idle_timer, pet.poop_timer,
+                      pet.fullscreen_timer, pet.fly_timer):
+                t.stop()
+            hud = RadarHUD(pet)
+            pet.set_hud(hud)
+            pet.show(); hud.show(); app.processEvents()
+            pet.is_poop_disabled = False
+
+            assert hud.poop_count_label.text() == "您已经铲了 0 坨便便了！"
+            assert not hasattr(hud, "last_event_label"), "仪表盘不应再保留「最新事件」标签"
+
+            def finish_cleanup(poop):
+                # 消散动画共 4 帧，跑完才会发 cleaned 信号
+                for _ in range(4):
+                    poop._on_clean_tick()
+
+            # 1) 鼠标点击大便
+            pet.spawn_poop_at_tail(); app.processEvents()
+            first = pet.active_poops[0]
+            first.start_cleanup()
+            finish_cleanup(first)
+            app.processEvents()
+            assert pet.cleaned_poop_count == 1, f"点击清理应计 1 坨，实际 {pet.cleaned_poop_count}"
+            assert hud.poop_count_label.text() == "您已经铲了 1 坨便便了！"
+
+            # 2) 一键铲屎 2 坨
+            pet.spawn_poop_at_tail(); pet.spawn_poop_at_tail(); app.processEvents()
+            n = pet.clean_all_poop("测试一键铲屎")
+            assert n == 2
+            for poop in list(pet.active_poops):
+                finish_cleanup(poop)
+            app.processEvents()
+            assert pet.cleaned_poop_count == 3, f"一键铲 2 坨后累计应为 3，实际 {pet.cleaned_poop_count}"
+            assert config.get_cleaned_poop_count() == 3, "计数应已写盘"
+
+            # 3) 隐身清理不计数
+            pet.spawn_poop_at_tail(); app.processEvents()
+            before = pet.cleaned_poop_count
+            pet.hide_pet(by_user=True, animate=False)
+            app.processEvents()
+            assert pet.cleaned_poop_count == before, "隐藏桌宠清理的大便不计入累计"
+
+            # 4) 模拟重启：从同一配置新建窗口应恢复
+            pet2 = CockatielWindow(start_with_fly_in=False)
+            assert pet2.cleaned_poop_count == 3, f"重启后应恢复为 3，实际 {pet2.cleaned_poop_count}"
+            pet2.close()
+            hud.close()
+            pet.close()
+
+    print("PASS: test_cleaned_poop_counter_persists")
+
+
 if __name__ == "__main__":
     test_models_definitions()
     test_wake_no_flicker_flow()
@@ -1615,4 +1704,5 @@ if __name__ == "__main__":
     test_context_menu_poop_option_in_release_vs_dev()
     test_head_hover_2s_trigger_flow()
     test_startup_fly_in_and_exit_fly_out_flow()
+    test_cleaned_poop_counter_persists()
     print("ALL TESTS PASSED!")
